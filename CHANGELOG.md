@@ -2,6 +2,9 @@
 
 ## Unreleased — NUDL-IDE development
 
+### Standalone IDE (2026-12-28)
+- Added single-file, zero-dependency browser IDE `ide.html` (editor, 11 examples, Run/Ctrl+Enter, output and line:column errors, download `.nudl`) with `ide.test.mjs` interpreter tests (9/9). The React app is unchanged.
+
 ### Language tooling
 - Added baseline regression tests for lexer, parser/interpreter execution, required schema fields, and code generation.
 - Improved delimiter diagnostics to use lexer tokens rather than counting raw characters, so delimiters inside strings and comments do not create false positives.

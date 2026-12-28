@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noodle IDE — NUDL 0.3</title>
+<meta name="description" content="Standalone browser IDE for Noodle (NUDL 0.3): editor, examples, and in-browser interpreter. No dependencies, no server.">
+<style>
+  :root{--bg:#10131a;--panel:#171c28;--panel2:#1e2536;--text:#e8ecf6;--muted:#9aa6bf;--accent:#f2b544;--accent2:#57c7a3;--err:#ff7a7a;--border:#2a3350;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+  header{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;padding:.7rem 1rem;background:var(--panel);border-bottom:1px solid var(--border)}
+  header h1{font-size:1.15rem;margin:0} header .sub{color:var(--muted);font-size:.85rem}
+  .spacer{flex:1}
+  button,select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:.5rem;padding:.5rem .8rem;font-size:.92rem;cursor:pointer}
+  button:hover,select:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);color:#1a1405;border-color:var(--accent);font-weight:700}
+  main{display:grid;grid-template-columns:1fr 1fr;gap:0;height:calc(100vh - 57px)}
+  @media(max-width:820px){main{grid-template-columns:1fr;height:auto}.pane{min-height:46vh}}
+  .pane{display:flex;flex-direction:column;min-width:0}
+  .pane+.pane{border-left:1px solid var(--border)}
+  .pane h2{font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0;padding:.55rem .9rem;background:var(--panel);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:.5rem}
+  .editorWrap{flex:1;display:flex;min-height:0;background:#0c0f16}
+  #lines{font-family:var(--mono);font-size:14px;line-height:1.5;color:#5b6a8c;text-align:right;padding:.8rem .5rem .8rem .7rem;overflow:hidden;user-select:none;white-space:pre}
+  #code{flex:1;resize:none;border:0;outline:0;background:transparent;color:var(--text);font-family:var(--mono);font-size:14px;line-height:1.5;padding:.8rem .8rem .8rem .2rem;tab-size:4;white-space:pre;overflow:auto}
+  #out{flex:1;overflow:auto;margin:0;padding:.8rem .9rem;font-family:var(--mono);font-size:14px;line-height:1.55;white-space:pre-wrap;word-break:break-word;background:#0c0f16}
+  #out .err{color:var(--err)} #out .meta{color:var(--muted)} #out .ok{color:var(--accent2)}
+  #status{font-size:.82rem;color:var(--muted);text-transform:none;letter-spacing:0}
+  footer{padding:.45rem 1rem;color:var(--muted);font-size:.82rem;background:var(--panel);border-top:1px solid var(--border)}
+  kbd{font-family:var(--mono);background:var(--panel2);border:1px solid var(--border);border-radius:.3rem;padding:0 .3rem}
+</style>
+</head>
+<body>
+<header>
+  <h1>🍜 Noodle IDE</h1><span class="sub">NUDL 0.3 · standalone · runs in your browser</span>
+  <span class="spacer"></span>
+  <label class="sub" for="example">Example</label>
+  <select id="example" aria-label="Load example"></select>
+  <button id="run" class="primary" type="button">▶ Run</button>
+  <button id="clear" type="button">Clear output</button>
+  <button id="download" type="button">Download .nudl</button>
+</header>
+<main>
+  <section class="pane" aria-label="Editor">
+    <h2><span>main.nudl</span><span id="status">Ctrl/⌘+Enter to run · Tab indents</span></h2>
+    <div class="editorWrap"><div id="lines" aria-hidden="true">1</div><textarea id="code" spellcheck="false" aria-label="Noodle source code"></textarea></div>
+  </section>
+  <section class="pane" aria-label="Output">
+    <h2><span>Output</span><span id="runMeta"></span></h2>
+    <pre id="out" aria-live="polite"></pre>
+  </section>
+</main>
+<footer>Supported here: <code>fn</code>, <code>let</code>, typed params/returns, <code>if/else</code>, <code>while</code>, <code>for</code>, <code>break/continue</code>, arrays + indexing, structs, <code>schema</code>/<code>data</code>, <code>print</code>, <code>len/str/average</code>, <code>math.*</code>, <code>regex.is_match/replace</code>. Errors show line:column. This is a browser interpreter subset — not the native C++ compiler, and not full NUDL 0.3 conformance.</footer>
+
+<script>
+'use strict';
+/* Noodle (NUDL 0.3) browser interpreter — original standalone implementation.
+   API: Noodle.run(source) -> {output:[], returnValue, error, steps, ms}
+        Noodle.EXAMPLES -> {name: source}                                  */
+(function (global) {
+  class NudlError extends Error {
+    constructor(message, line, col) {
+      super(line ? message + ' (line ' + line + ', column ' + col + ')' : message);
+      this.line = line; this.col = col;
+    }
+  }
+  const KEYWORDS = new Set(['fn','let','var','const','if','else','while','for','in','return','break','continue','true','false','null','nil','struct','schema','data','required','and','or','not']);
+
+  function lex(src) {
+    const toks = []; let i = 0, line = 1, col = 1;
+    const adv = (n) => { for (let k = 0; k < (n || 1); k++) { if (src[i] === '\n') { line++; col = 1; } else col++; i++; } };
+    while (i < src.length) {
+      const c = src[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { adv(); continue; }
+      if (c === '/' && src[i + 1] === '/') { while (i < src.length && src[i] !== '\n') adv(); continue; }
+      if (c === '/' && src[i + 1] === '*') {
+        const sl = line, sc = col; adv(2);
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) adv();
+        if (i >= src.length) throw new NudlError('Unterminated block comment', sl, sc);
+        adv(2); continue;
+      }
+      const sl = line, sc = col;
+      if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(src[i + 1] || ''))) {
+        let s = '';
+        while (i < src.length && /[0-9._eE+-]/.test(src[i])) {
+          // stop +/- unless exponent
+          if ((src[i] === '+' || src[i] === '-') && !/[eE]/.test(s.slice(-1))) break;
+          if (src[i] === '.' && s.includes('.')) break;
+          s += src[i]; adv();
+        }
+        const v = Number(s.replace(/_/g, ''));
+        if (!Number.isFinite(v)) throw new NudlError("Invalid number '" + s + "'", sl, sc);
+        toks.push({ t: 'num', v, line: sl, col: sc }); continue;
+      }
+      if (c === '"' || c === "'") {
+        const q = c; adv(); let s = '';
+        while (i < src.length && src[i] !== q) {
+          if (src[i] === '\n') throw new NudlError('Unterminated string', sl, sc);
+          if (src[i] === '\\') {
+            adv(); const e = src[i];
+            s += ({ n: '\n', t: '\t', r: '\r', '\\': '\\', '"': '"', "'": "'", '0': '\0' })[e] ?? e;
+            adv();
+          } else { s += src[i]; adv(); }
+        }
+        if (i >= src.length) throw new NudlError('Unterminated string', sl, sc);
+        adv(); toks.push({ t: 'str', v: s, line: sl, col: sc }); continue;
+      }
+      if (/[A-Za-z_]/.test(c)) {
+        let s = '';
+        while (i < src.length && /[A-Za-z0-9_]/.test(src[i])) { s += src[i]; adv(); }
+        toks.push({ t: KEYWORDS.has(s) ? 'kw' : 'id', v: s, line: sl, col: sc }); continue;
+      }
+      const three = src.slice(i, i + 3), two = src.slice(i, i + 2);
+      if (three === '...') { toks.push({ t: 'sym', v: three, line: sl, col: sc }); adv(3); continue; }
+      if (['->','==','!=','<=','>=','&&','||','+=','-=','*=','/=','%=','**','=>'].includes(two)) {
+        toks.push({ t: 'sym', v: two, line: sl, col: sc }); adv(2); continue;
+      }
+      if ('(){}[];,.:=<>+-*/%!'.includes(c)) { toks.push({ t: 'sym', v: c, line: sl, col: sc }); adv(); continue; }
+      throw new NudlError("Unexpected character '" + c + "'", sl, sc);
+    }
+    toks.push({ t: 'eof', v: '<end>', line, col });
+    return toks;
+  }
+
+  class Parser {
+    constructor(toks) { this.toks = toks; this.i = 0; }
+    peek(k) { return this.toks[Math.min(this.i + (k || 0), this.toks.length - 1)]; }
+    next() { return this.toks[this.i++]; }
+    at(v) { return this.peek().v === v; }
+    eat(v) { if (this.at(v)) { this.next(); return true; } return false; }
+    expect(v) {
+      const t = this.peek();
+      if (t.v !== v) throw new NudlError("Expected '" + v + "' but found '" + t.v + "'", t.line, t.col);
+      return this.next();
+    }
+    expectId(what) {
+      const t = this.peek();
+      if (t.t !== 'id') throw new NudlError('Expected ' + (what || 'a name') + " but found '" + t.v + "'", t.line, t.col);
+      return this.next();
+    }
+    semi() { while (this.eat(';')) {} }
+
+    parseProgram() {
+      const prog = { functions: new Map(), body: [], data: [] };
+      while (this.peek().t !== 'eof') {
+        this.semi();
+        if (this.peek().t === 'eof') break;
+        if (this.at('fn')) { const f = this.parseFn(); prog.functions.set(f.name, f); }
+        else if (this.at('struct') || this.at('schema')) this.parseTypeDecl();
+        else if (this.at('data')) prog.data.push(this.parseData());
+        else prog.body.push(this.parseStmt());
+      }
+      return prog;
+    }
+    // Optional ": type" / "-> type"; type may be name, name<...>, name[], (a,b)
+    skipType() {
+      const t = this.peek();
+      if (t.t === 'id' || t.t === 'kw') this.next();
+      else if (this.eat('(')) { let d = 1; while (d && this.peek().t !== 'eof') { const x = this.next().v; if (x === '(') d++; if (x === ')') d--; } }
+      if (this.at('<')) { let d = 0; do { const x = this.next().v; if (x === '<') d++; if (x === '>') d--; } while (d > 0 && this.peek().t !== 'eof'); }
+      while (this.at('[') && this.peek(1).v === ']') { this.next(); this.next(); }
+    }
+    parseFn() {
+      this.expect('fn');
+      const nameTok = this.expectId('function name');
+      this.expect('(');
+      const params = [];
+      if (!this.at(')')) {
+        do {
+          const p = this.expectId('parameter name'); params.push(p.v);
+          if (this.eat(':')) this.skipType();
+          if (this.eat('=')) this.parseExpr(); // default: parsed, not applied
+        } while (this.eat(','));
+      }
+      this.expect(')');
+      if (this.eat('->')) this.skipType();
+      const body = this.parseBlock();
+      return { name: nameTok.v, params, body, line: nameTok.line, col: nameTok.col };
+    }
+    parseTypeDecl() {
+      this.next(); // struct | schema
+      this.expectId('type name');
+      if (this.eat(':')) this.skipType();
+      this.expect('{');
+      let depth = 1;
+      while (depth > 0) {
+        const t = this.next();
+        if (t.t === 'eof') throw new NudlError('Unterminated type declaration', t.line, t.col);
+        if (t.v === '{') depth++; if (t.v === '}') depth--;
+      }
+      this.semi();
+    }
+    parseData() {
+      this.expect('data');
+      const name = this.expectId('data name').v;
+      if (this.eat(':')) this.skipType();
+      this.expect('{');
+      const records = [];
+      while (!this.at('}')) {
+        if (this.peek().t === 'eof') throw new NudlError('Unterminated data block', this.peek().line, this.peek().col);
+        records.push(this.parseRecord());
+        this.eat(','); this.semi();
+      }
+      this.expect('}'); this.semi();
+      return { name, records };
+    }
+    parseRecord() { // { k: expr, ... } or { k = expr }
+      this.expect('{');
+      const fields = [];
+      while (!this.at('}')) {
+        const k = this.peek();
+        if (k.t !== 'id' && k.t !== 'kw' && k.t !== 'str') throw new NudlError("Expected field name but found '" + k.v + "'", k.line, k.col);
+        this.next();
+        if (!this.eat(':') && !this.eat('=')) throw new NudlError("Expected ':' after field '" + k.v + "'", this.peek().line, this.peek().col);
+        fields.push([k.v, this.parseExpr()]);
+        if (!this.eat(',')) break;
+        if (this.at('}')) break;
+      }
+      this.expect('}');
+      return { type: 'record', fields };
+    }
+    parseBlock() {
+      this.expect('{');
+      const stmts = [];
+      while (!this.at('}')) {
+        if (this.peek().t === 'eof') throw new NudlError('Unterminated block — missing }', this.peek().line, this.peek().col);
+        this.semi();
+        if (this.at('}')) break;
+        if (this.at('fn')) throw new NudlError('Nested fn declarations are not supported here; move the function to top level', this.peek().line, this.peek().col);
+        if (this.at('struct') || this.at('schema')) { this.parseTypeDecl(); continue; }
+        if (this.at('data')) { const d = this.parseData(); stmts.push({ type: 'dataStmt', data: d }); continue; }
+        stmts.push(this.parseStmt());
+      }
+      this.expect('}');
+      return stmts;
+    }
+    parseLet() {
+      const t = this.next(); // let | var | const
+      const name = this.expectId('variable name').v;
+      if (this.eat(':')) this.skipType();
+      let value = null;
+      if (this.eat('=')) value = this.parseExpr();
+      return { type: 'let', name, value, line: t.line, col: t.col };
+    }
+    parseStmt() {
+      const t = this.peek();
+      if (t.v === 'let' || t.v === 'var' || t.v === 'const') {
+        const s = this.parseLet();
+        this.semi();
+        return s;
+      }
+      if (t.v === 'return') {
+        this.next();
+        const value = (this.at(';') || this.at('}') || this.peek().t === 'eof') ? null : this.parseExpr();
+        this.semi();
+        return { type: 'return', value, line: t.line, col: t.col };
+      }
+      if (t.v === 'if') {
+        this.next(); this.expect('(');
+        const cond = this.parseExpr(); this.expect(')');
+        const then = this.parseBlock();
+        let els = null;
+        if (this.eat('else')) els = this.at('if') ? [this.parseStmt()] : this.parseBlock();
+        return { type: 'if', cond, then, els, line: t.line, col: t.col };
+      }
+      if (t.v === 'while') {
+        this.next(); this.expect('(');
+        const cond = this.parseExpr(); this.expect(')');
+        return { type: 'while', cond, body: this.parseBlock(), line: t.line, col: t.col };
+      }
+      if (t.v === 'for') {
+        this.next(); this.expect('(');
+        // for x in expr { }  |  for (let i = 0; i < n; i = i + 1) { }
+        if (this.peek().t === 'id' && this.peek(1).v === 'in') {
+          const name = this.next().v; this.next();
+          const iter = this.parseExpr(); this.expect(')');
+          return { type: 'forIn', name, iter, body: this.parseBlock(), line: t.line, col: t.col };
+        }
+        let init = null;
+        if (!this.at(';')) init = ['let','var','const'].includes(this.peek().v) ? this.parseLet() : this.parseStmtNoSemi();
+        this.expect(';');
+        const cond = this.at(';') ? null : this.parseExpr();
+        this.expect(';');
+        const step = this.at(')') ? null : this.parseStmtNoSemi();
+        this.expect(')');
+        return { type: 'for', init, cond, step, body: this.parseBlock(), line: t.line, col: t.col };
+      }
+      if (t.v === 'break' || t.v === 'continue') { this.next(); this.semi(); return { type: t.v, line: t.line, col: t.col }; }
+      if (t.v === '{') return { type: 'block', body: this.parseBlock(), line: t.line, col: t.col };
+      const s = this.parseStmtNoSemi();
+      this.semi();
+      return s;
+    }
+    parseStmtNoSemi() {
+      // assignment / compound assignment / expression statement
+      const save = this.i;
+      const t = this.peek();
+      if (t.t === 'id') {
+        // look ahead for a target: name, name[expr], name.field, then = or op=
+        let j = this.i + 1, depth = 0, ok = true;
+        while (j < this.toks.length) {
+          const v = this.toks[j].v;
+          if (depth === 0 && ['=','+=','-=','*=','/=','%='].includes(v)) break;
+          if (v === '[') depth++;
+          else if (v === ']') depth--;
+          else if (depth === 0 && v !== '.' && this.toks[j].t !== 'id' && this.toks[j].t !== 'num' && this.toks[j].t !== 'str') { ok = false; break; }
+          j++;
+        }
+        if (ok && j < this.toks.length && ['=','+=','-=','*=','/=','%='].includes(this.toks[j].v) && depth === 0) {
+          const target = this.parsePostfix();
+          const op = this.next().v;
+          const value = this.parseExpr();
+          return { type: 'assign', target, op, value, line: t.line, col: t.col };
+        }
+        this.i = save;
+      }
+      const expr = this.parseExpr();
+      return { type: 'expr', expr, line: t.line, col: t.col };
+    }
+    parseExpr() { return this.parseOr(); }
+    parseOr() {
+      let l = this.parseAnd();
+      while (this.at('||') || this.at('or')) { const op = this.next(); l = { type: 'bin', op: '||', l, r: this.parseAnd(), line: op.line, col: op.col }; }
+      return l;
+    }
+    parseAnd() {
+      let l = this.parseCmp();
+      while (this.at('&&') || this.at('and')) { const op = this.next(); l = { type: 'bin', op: '&&', l, r: this.parseCmp(), line: op.line, col: op.col }; }
+      return l;
+    }
+    parseCmp() {
+      let l = this.parseAdd();
+      while (['==','!=','<','<=','>','>='].includes(this.peek().v)) {
+        const op = this.next();
+        l = { type: 'bin', op: op.v, l, r: this.parseAdd(), line: op.line, col: op.col };
+      }
+      return l;
+    }
+    parseAdd() {
+      let l = this.parseMul();
+      while (this.at('+') || this.at('-')) { const op = this.next(); l = { type: 'bin', op: op.v, l, r: this.parseMul(), line: op.line, col: op.col }; }
+      return l;
+    }
+    parseMul() {
+      let l = this.parsePow();
+      while (['*','/','%'].includes(this.peek().v)) { const op = this.next(); l = { type: 'bin', op: op.v, l, r: this.parsePow(), line: op.line, col: op.col }; }
+      return l;
+    }
+    parsePow() {
+      const l = this.parseUnary();
+      if (this.at('**')) { const op = this.next(); return { type: 'bin', op: '**', l, r: this.parsePow(), line: op.line, col: op.col }; }
+      return l;
+    }
+    parseUnary() {
+      const t = this.peek();
+      if (t.v === '-' || t.v === '!' || t.v === 'not') { this.next(); return { type: 'un', op: t.v === 'not' ? '!' : t.v, x: this.parseUnary(), line: t.line, col: t.col }; }
+      if (t.v === '+') { this.next(); return this.parseUnary(); }
+      return this.parsePostfix();
+    }
+    parsePostfix() {
+      let e = this.parsePrimary();
+      for (;;) {
+        const t = this.peek();
+        if (t.v === '[') {
+          this.next(); const idx = this.parseExpr(); this.expect(']');
+          e = { type: 'index', obj: e, idx, line: t.line, col: t.col };
+        } else if (t.v === '.') {
+          this.next();
+          const p = this.peek();
+          if (p.t !== 'id' && p.t !== 'kw') throw new NudlError("Expected property name after '.'", p.line, p.col);
+          this.next();
+          e = { type: 'member', obj: e, prop: p.v, line: t.line, col: t.col };
+        } else break;
+      }
+      return e;
+    }
+    parsePrimary() {
+      const t = this.peek();
+      if (t.t === 'num') { this.next(); return { type: 'lit', v: t.v, line: t.line, col: t.col }; }
+      if (t.t === 'str') { this.next(); return { type: 'lit', v: t.v, line: t.line, col: t.col }; }
+      if (t.v === 'true' || t.v === 'false') { this.next(); return { type: 'lit', v: t.v === 'true', line: t.line, col: t.col }; }
+      if (t.v === 'null' || t.v === 'nil') { this.next(); return { type: 'lit', v: null, line: t.line, col: t.col }; }
+      if (t.v === '(') { this.next(); const e = this.parseExpr(); this.expect(')'); return e; }
+      if (t.v === '[') {
+        this.next(); const els = [];
+        if (!this.at(']')) { do { els.push(this.parseExpr()); } while (this.eat(',')); }
+        this.expect(']');
+        return { type: 'array', els, line: t.line, col: t.col };
+      }
+      if (t.v === '{') { const r = this.parseRecord(); r.line = t.line; r.col = t.col; return r; }
+      if (t.t === 'id') {
+        this.next();
+        // Struct instantiation: Name { field: expr, ... }
+        if (this.at('{') && this.peek(1).t === 'id' && (this.peek(2).v === ':' || this.peek(2).v === '=')) {
+          const r = this.parseRecord();
+          return { type: 'record', struct: t.v, fields: r.fields, line: t.line, col: t.col };
+        }
+        // Call: name(args) or ns.name(args)
+        let callee = t.v;
+        if (this.at('.') && this.peek(1).t === 'id' && this.peek(2).v === '(') {
+          this.next(); callee += '.' + this.next().v;
+        }
+        if (this.at('(')) {
+          this.next(); const args = [];
+          if (!this.at(')')) { do { args.push(this.parseExpr()); } while (this.eat(',')); }
+          this.expect(')');
+          return { type: 'call', callee, args, line: t.line, col: t.col };
+        }
+        return { type: 'name', v: callee, line: t.line, col: t.col };
+      }
+      throw new NudlError("Unexpected '" + t.v + "' — expected a value", t.line, t.col);
+    }
+  }
+
+  function fmt(v) {
+    if (v === null || v === undefined) return 'null';
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(Math.round(v * 1e6) / 1e6);
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) return '[' + v.map(fmt).join(', ') + ']';
+    if (typeof v === 'object') {
+      const keys = Object.keys(v).filter((k) => k !== '__struct');
+      return '{ ' + keys.map((k) => k + ': ' + fmt(v[k])).join(', ') + ' }';
+    }
+    return String(v);
+  }
+  const truthy = (v) => !(v === null || v === undefined || v === false || v === 0 || v === '');
+
+  class ReturnSignal { constructor(v) { this.v = v; } }
+  class BreakSignal {}
+  class ContinueSignal {}
+
+  function run(source, opts) {
+    const maxSteps = (opts && opts.maxSteps) || 100000;
+    const output = [];
+    let steps = 0, depth = 0;
+    const started = Date.now();
+    try {
+      const prog = new Parser(lex(String(source))).parseProgram();
+      const globals = Object.create(null);
+      const tick = (node) => {
+        if (++steps > maxSteps) throw new NudlError('Execution exceeded safety limit of ' + maxSteps + ' steps (possible infinite loop)', node && node.line, node && node.col);
+      };
+
+      function lookup(scope, name, node) {
+        for (let s = scope; s; s = s.parent) if (name in s.vars) return s.vars[name];
+        throw new NudlError("Undefined variable '" + name + "'", node.line, node.col);
+      }
+      function assignName(scope, name, value, node) {
+        for (let s = scope; s; s = s.parent) if (name in s.vars) { s.vars[name] = value; return; }
+        // Match the reference IDE: assignment to a new name creates it in scope.
+        scope.vars[name] = value;
+      }
+
+      function evalExpr(e, scope) {
+        tick(e);
+        switch (e.type) {
+          case 'lit': return e.v;
+          case 'name': return lookup(scope, e.v, e);
+          case 'array': return e.els.map((x) => evalExpr(x, scope));
+          case 'record': {
+            const o = {};
+            if (e.struct) o.__struct = e.struct;
+            for (const [k, x] of e.fields) o[k] = evalExpr(x, scope);
+            return o;
+          }
+          case 'un': {
+            const v = evalExpr(e.x, scope);
+            return e.op === '-' ? -Number(v) : !truthy(v);
+          }
+          case 'bin': {
+            if (e.op === '&&') return truthy(evalExpr(e.l, scope)) ? truthy(evalExpr(e.r, scope)) : false;
+            if (e.op === '||') return truthy(evalExpr(e.l, scope)) ? true : truthy(evalExpr(e.r, scope));
+            const l = evalExpr(e.l, scope), r = evalExpr(e.r, scope);
+            switch (e.op) {
+              case '+':
+                if (typeof l === 'string' || typeof r === 'string') return fmt(l) + fmt(r);
+                if (Array.isArray(l) && Array.isArray(r)) return l.concat(r);
+                return Number(l) + Number(r);
+              case '-': return Number(l) - Number(r);
+              case '*': return Number(l) * Number(r);
+              case '/':
+                if (Number(r) === 0) throw new NudlError('Division by zero', e.line, e.col);
+                return Number(l) / Number(r);
+              case '%':
+                if (Number(r) === 0) throw new NudlError('Division by zero (modulo)', e.line, e.col);
+                return Number(l) % Number(r);
+              case '**': return Math.pow(Number(l), Number(r));
+              case '==': return l === r || fmt(l) === fmt(r);
+              case '!=': return !(l === r || fmt(l) === fmt(r));
+              case '<': case '<=': case '>': case '>=': {
+                const a = (typeof l === 'string' && typeof r === 'string') ? l : Number(l);
+                const b = (typeof l === 'string' && typeof r === 'string') ? r : Number(r);
+                return e.op === '<' ? a < b : e.op === '<=' ? a <= b : e.op === '>' ? a > b : a >= b;
+              }
+            }
+            throw new NudlError("Unknown operator '" + e.op + "'", e.line, e.col);
+          }
+          case 'member': {
+            const o = evalExpr(e.obj, scope);
+            if ((Array.isArray(o) || typeof o === 'string') && e.prop === 'length') return o.length;
+            if (o && typeof o === 'object') {
+              if (e.prop in o) return o[e.prop];
+              throw new NudlError("No field '" + e.prop + "' on " + fmt(o), e.line, e.col);
+            }
+            throw new NudlError("Cannot access property '" + e.prop + "' of " + fmt(o), e.line, e.col);
+          }
+          case 'index': {
+            const o = evalExpr(e.obj, scope), idx = evalExpr(e.idx, scope);
+            if (Array.isArray(o) || typeof o === 'string') {
+              const n = Number(idx);
+              if (!Number.isInteger(n) || n < 0 || n >= o.length)
+                throw new NudlError('Index ' + fmt(idx) + ' out of bounds (length ' + o.length + ')', e.line, e.col);
+              return o[n];
+            }
+            if (o && typeof o === 'object') return o[idx];
+            throw new NudlError('Cannot index into ' + fmt(o), e.line, e.col);
+          }
+          case 'call': {
+            const args = e.args.map((a) => evalExpr(a, scope));
+            return call(e, args, scope);
+          }
+        }
+        throw new NudlError('Cannot evaluate expression', e.line, e.col);
+      }
+
+      function needArgs(e, args, n) {
+        if (args.length !== n) throw new NudlError("Function '" + e.callee + "()' expected " + n + ' argument(s), but received ' + args.length, e.line, e.col);
+      }
+      function call(e, args, scope) {
+        const name = e.callee;
+        if (name === 'print') { output.push(args.map(fmt).join(' ')); return null; }
+        if (name === 'len') { needArgs(e, args, 1); const a = args[0]; return (Array.isArray(a) || typeof a === 'string') ? a.length : (a && typeof a === 'object' ? Object.keys(a).filter((k) => k !== '__struct').length : 0); }
+        if (name === 'str') { needArgs(e, args, 1); return fmt(args[0]); }
+        if (name === 'typeof') { needArgs(e, args, 1); return args[0] === null ? 'null' : Array.isArray(args[0]) ? 'array' : typeof args[0]; }
+        if (name === 'average' || name === 'sum') {
+          const arr = Array.isArray(args[0]) ? args[0] : args;
+          const total = arr.reduce((a, x) => a + Number(x), 0);
+          return name === 'sum' ? total : (arr.length ? total / arr.length : 0);
+        }
+        if (name === 'push') { needArgs(e, args, 2); if (!Array.isArray(args[0])) throw new NudlError('push() needs an array first', e.line, e.col); args[0].push(args[1]); return args[0]; }
+        if (name === 'int') { needArgs(e, args, 1); return Math.trunc(Number(args[0])); }
+        if (name === 'float') { needArgs(e, args, 1); return Number(args[0]); }
+        if (name === 'regex.is_match') {
+          needArgs(e, args, 2);
+          try { return new RegExp(String(args[0])).test(String(args[1])); }
+          catch (err) { throw new NudlError('Invalid regex: ' + err.message, e.line, e.col); }
+        }
+        if (name === 'regex.replace') {
+          needArgs(e, args, 3);
+          try { return String(args[1]).replace(new RegExp(String(args[0]), 'g'), String(args[2])); }
+          catch (err) { throw new NudlError('Invalid regex: ' + err.message, e.line, e.col); }
+        }
+        if (name.startsWith('math.')) {
+          const m = name.slice(5), nums = args.map(Number);
+          const table = { sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil, round: Math.round, sin: Math.sin, cos: Math.cos, tan: Math.tan, log: Math.log, exp: Math.exp };
+          if (m === 'pow') { needArgs(e, args, 2); return Math.pow(nums[0], nums[1]); }
+          if (m === 'min') return Math.min.apply(null, nums);
+          if (m === 'max') return Math.max.apply(null, nums);
+          if (table[m]) { needArgs(e, args, 1); return table[m](nums[0]); }
+          throw new NudlError("Unknown function '" + name + "()'", e.line, e.col);
+        }
+        const fn = prog.functions.get(name);
+        if (!fn) throw new NudlError("Unknown function '" + name + "()'", e.line, e.col);
+        if (fn.params.length !== args.length)
+          throw new NudlError("Function '" + name + "()' expected " + fn.params.length + ' arguments, but received ' + args.length, e.line, e.col);
+        if (++depth > 500) { depth--; throw new NudlError('Call stack too deep (recursion limit 500) in ' + name + '()', e.line, e.col); }
+        try {
+          const local = { vars: Object.create(null), parent: { vars: globals, parent: null } };
+          fn.params.forEach((p, idx) => { local.vars[p] = args[idx]; });
+          execBlock(fn.body, local);
+          return null;
+        } catch (sig) {
+          if (sig instanceof ReturnSignal) return sig.v;
+          throw sig;
+        } finally { depth--; }
+      }
+
+      function execBlock(stmts, scope) {
+        const child = { vars: Object.create(null), parent: scope };
+        for (const s of stmts) execStmt(s, child);
+      }
+      function execStmt(s, scope) {
+        tick(s);
+        switch (s.type) {
+          case 'let':
+            scope.vars[s.name] = s.value ? evalExpr(s.value, scope) : null;
+            return;
+          case 'assign': {
+            let value = evalExpr(s.value, scope);
+            if (s.op !== '=') {
+              const cur = evalExpr(s.target, scope);
+              const fake = { type: 'bin', op: s.op[0], l: { type: 'lit', v: cur }, r: { type: 'lit', v: value }, line: s.line, col: s.col };
+              value = evalExpr(fake, scope);
+            }
+            if (s.target.type === 'name') { assignName(scope, s.target.v, value, s); return; }
+            if (s.target.type === 'index') {
+              const o = evalExpr(s.target.obj, scope), idx = Number(evalExpr(s.target.idx, scope));
+              if (!Array.isArray(o)) throw new NudlError('Cannot index-assign into ' + fmt(o), s.line, s.col);
+              if (!Number.isInteger(idx) || idx < 0 || idx >= o.length) throw new NudlError('Index ' + idx + ' out of bounds (length ' + o.length + ')', s.line, s.col);
+              o[idx] = value; return;
+            }
+            if (s.target.type === 'member') {
+              const o = evalExpr(s.target.obj, scope);
+              if (!o || typeof o !== 'object') throw new NudlError('Cannot set field on ' + fmt(o), s.line, s.col);
+              o[s.target.prop] = value; return;
+            }
+            throw new NudlError('Invalid assignment target', s.line, s.col);
+          }
+          case 'return': throw new ReturnSignal(s.value ? evalExpr(s.value, scope) : null);
+          case 'expr': evalExpr(s.expr, scope); return;
+          case 'block': execBlock(s.body, scope); return;
+          case 'dataStmt':
+            globals[s.data.name] = s.data.records.map((r) => evalExpr(r, { vars: globals, parent: null }));
+            return;
+          case 'if':
+            if (truthy(evalExpr(s.cond, scope))) execBlock(s.then, scope);
+            else if (s.els) execBlock(s.els, scope);
+            return;
+          case 'while':
+            while (truthy(evalExpr(s.cond, scope))) {
+              tick(s);
+              try { execBlock(s.body, scope); }
+              catch (sig) { if (sig instanceof BreakSignal) break; if (sig instanceof ContinueSignal) continue; throw sig; }
+            }
+            return;
+          case 'forIn': {
+            const iter = evalExpr(s.iter, scope);
+            if (!Array.isArray(iter) && typeof iter !== 'string') throw new NudlError('for-in needs an array, got ' + fmt(iter), s.line, s.col);
+            for (const item of iter) {
+              tick(s);
+              const child = { vars: Object.create(null), parent: scope };
+              child.vars[s.name] = item;
+              try { for (const b of s.body) execStmt(b, child); }
+              catch (sig) { if (sig instanceof BreakSignal) break; if (sig instanceof ContinueSignal) continue; throw sig; }
+            }
+            return;
+          }
+          case 'for': {
+            const child = { vars: Object.create(null), parent: scope };
+            if (s.init) execStmt(s.init, child);
+            while (!s.cond || truthy(evalExpr(s.cond, child))) {
+              tick(s);
+              try { execBlock(s.body, child); }
+              catch (sig) { if (sig instanceof BreakSignal) break; if (!(sig instanceof ContinueSignal)) throw sig; }
+              if (s.step) execStmt(s.step, child);
+            }
+            return;
+          }
+          case 'break': throw new BreakSignal();
+          case 'continue': throw new ContinueSignal();
+        }
+        throw new NudlError('Unknown statement', s.line, s.col);
+      }
+
+      for (const d of prog.data) globals[d.name] = d.records.map((r) => evalExpr(r, { vars: globals, parent: null }));
+
+      const top = { vars: globals, parent: null };
+      let returnValue = null, returned = false;
+      try {
+        for (const s of prog.body) execStmt(s, top);
+      } catch (sig) {
+        if (sig instanceof ReturnSignal) { returnValue = sig.v; returned = true; }
+        else if (sig instanceof BreakSignal || sig instanceof ContinueSignal)
+          throw new NudlError('break/continue outside a loop');
+        else throw sig;
+      }
+      if (!returned && prog.functions.has('main')) {
+        returnValue = call({ callee: 'main', line: prog.functions.get('main').line, col: prog.functions.get('main').col }, [], top);
+      }
+      return { output, returnValue, error: null, steps, ms: Date.now() - started };
+    } catch (err) {
+      return { output, returnValue: null, error: err && err.message ? err.message : String(err), steps, ms: Date.now() - started };
+    }
+  }
+
+  const EXAMPLES = {
+    'Hello': '// NUDL 0.3 - Welcome to Noodle Language\nfn main() -> i64 {\n    print("Hello, Noodle 0.3!");\n    print("Deterministic data & program logic in one coherent language.");\n    return 0;\n}\n',
+    'Functions & math': '// Functions, types, arithmetic\nfn add(a: i64, b: i64) -> i64 {\n    return a + b;\n}\nfn multiply(a: i64, b: i64) -> i64 {\n    return a * b;\n}\nfn hypotenuse_squared(a: i64, b: i64) -> i64 {\n    let a_squared = multiply(a, a);\n    let b_squared = multiply(b, b);\n    return add(a_squared, b_squared);\n}\nfn main() -> i64 {\n    print("Hypotenuse squared (3^2 + 4^2):");\n    print(hypotenuse_squared(3, 4));\n    print(2 + 3 * 4);\n    print((2 + 3) * 4);\n    return 0;\n}\n',
+    'Conditionals': 'fn classify(val: i64) -> string {\n    if (val > 0) {\n        return "Positive";\n    } else if (val < 0) {\n        return "Negative";\n    } else {\n        return "Zero";\n    }\n}\nfn main() -> i64 {\n    print(classify(42));\n    print(classify(0));\n    print(classify(-7));\n    return 0;\n}\n',
+    'Loops': 'fn sum_first_n(n: i64) -> i64 {\n    let sum: i64 = 0;\n    let i: i64 = 1;\n    while (i <= n) {\n        sum = sum + i;\n        i = i + 1;\n    }\n    return sum;\n}\nfn main() -> i64 {\n    print("Sum 1..10:");\n    print(sum_first_n(10));\n    for (let k = 0; k < 5; k = k + 1) {\n        print(k);\n    }\n    for (x in [10, 20, 30]) {\n        print(x);\n    }\n    return 0;\n}\n',
+    'Arrays': 'fn main() -> i64 {\n    let numbers = [10, 20, 30, 40, 50];\n    print("Array elements:");\n    print(numbers);\n    print(numbers[0]);\n    print(numbers[2]);\n    print(len(numbers));\n    print(average(numbers));\n    numbers[1] = 99;\n    print(numbers);\n    return 0;\n}\n',
+    'Recursion': 'fn fib(n: i64) -> i64 {\n    if (n < 2) {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\nfn main() -> i64 {\n    print(fib(15));\n    return 0;\n}\n',
+    'Structures': 'struct Point {\n    x: f64;\n    y: f64;\n}\nfn main() -> i64 {\n    let p = Point { x: 12.5, y: 24.0 };\n    print(p);\n    print(p.x);\n    return 0;\n}\n',
+    'Schema & data': 'schema SensorReading {\n    id: u64 required;\n    sensor: text required;\n    value: f64 required;\n    unit: text required;\n    valid: bool = true;\n}\ndata input_readings: SensorReading {\n    { id: 1, sensor: "TEMP-A", value: 21.5, unit: "C", valid: true }\n    { id: 2, sensor: "TEMP-A", value: 22.0, unit: "C", valid: true }\n}\nfn main() -> i64 {\n    print(input_readings);\n    print(input_readings[0].sensor);\n    return 0;\n}\n',
+    'Regex & logic': 'fn implies(p: bool, q: bool) -> bool {\n    return !p || q;\n}\nfn main() -> i64 {\n    print(regex.is_match("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$", "research@example.org"));\n    print(implies(true, false));\n    print(implies(false, true));\n    print(math.sqrt(144));\n    return 0;\n}\n',
+    'Top-level (no main)': 'let values = [10, 20, 30, 40, 50];\nprint(values[0]);\nprint(values[4]);\nlet i: i64 = 0;\nwhile (i < 3) {\n    print(i);\n    i = i + 1;\n}\n',
+    'Error demo': 'fn main() -> i64 {\n    print("About to divide...");\n    print(10 / 0);\n    print("never reached");\n    return 0;\n}\n'
+  };
+
+  global.Noodle = { run, EXAMPLES, version: '0.3.0-standalone' };
+  if (typeof module !== 'undefined' && module.exports) module.exports = global.Noodle;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* ---- IDE wiring (browser only) ---- */
+if (typeof document !== 'undefined') {
+  const codeEl = document.getElementById('code');
+  const outEl = document.getElementById('out');
+  const linesEl = document.getElementById('lines');
+  const sel = document.getElementById('example');
+  const meta = document.getElementById('runMeta');
+  const names = Object.keys(window.Noodle.EXAMPLES);
+  names.forEach((n) => { const o = document.createElement('option'); o.value = n; o.textContent = n; sel.appendChild(o); });
+
+  function paintLines() {
+    const n = codeEl.value.split('\n').length;
+    let s = '';
+    for (let i = 1; i <= n; i++) s += i + '\n';
+    linesEl.textContent = s;
+    linesEl.scrollTop = codeEl.scrollTop;
+  }
+  function setCode(src) { codeEl.value = src; paintLines(); try { localStorage.setItem('noodle-ide-code', src); } catch (e) {} }
+  function show(html) { outEl.innerHTML = html; }
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function runCode() {
+    const r = window.Noodle.run(codeEl.value);
+    let html = r.output.map((l) => esc(l)).join('\n');
+    if (html) html += '\n';
+    if (r.error) html += '<span class="err">Error: ' + esc(r.error) + '</span>\n';
+    else {
+      if (r.returnValue !== null && r.returnValue !== undefined)
+        html += '<span class="meta">→ returned ' + esc(String(r.returnValue)) + '</span>\n';
+      html += '<span class="ok">✓ finished</span> <span class="meta">(' + r.steps + ' steps, ' + r.ms + ' ms)</span>';
+    }
+    show(html || '<span class="meta">(no output)</span>');
+    meta.textContent = r.error ? 'error' : r.steps + ' steps · ' + r.ms + ' ms';
+  }
+  sel.addEventListener('change', () => { setCode(window.Noodle.EXAMPLES[sel.value]); runCode(); });
+  document.getElementById('run').addEventListener('click', runCode);
+  document.getElementById('clear').addEventListener('click', () => { show(''); meta.textContent = ''; });
+  document.getElementById('download').addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([codeEl.value], { type: 'text/plain' }));
+    a.download = 'main.nudl'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  codeEl.addEventListener('input', () => { paintLines(); try { localStorage.setItem('noodle-ide-code', codeEl.value); } catch (e) {} });
+  codeEl.addEventListener('scroll', () => { linesEl.scrollTop = codeEl.scrollTop; });
+  codeEl.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); runCode(); }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      const s = codeEl.selectionStart;
+      codeEl.setRangeText('    ', s, codeEl.selectionEnd, 'end');
+      paintLines();
+    }
+  });
+  let saved = null;
+  try { saved = localStorage.getItem('noodle-ide-code'); } catch (e) {}
+  setCode(saved && saved.trim() ? saved : window.Noodle.EXAMPLES['Hello']);
+  runCode();
+}
+</script>
+</body>
+</html>
